@@ -2,8 +2,11 @@
 
 from ktrain import text
 import os
+import re
 import urllib.request
 import shutil
+import tempfile
+from pathlib import Path
 import textract
 from multiprocessing import Process, Queue
 import requests
@@ -59,40 +62,83 @@ def subjects(string, string_list):
 	)
 	return res
 
+def _index_snapshot(folder, rebuild):
+	"""Reject unrelated destinations and notice changes during a rebuild."""
+	if folder.is_symlink():
+		raise ValueError('The index directory cannot be a symbolic link')
+	if not folder.exists():
+		return None
+	if not rebuild or not folder.is_dir():
+		raise ValueError(f'Index path already exists: {folder}')
+
+	# Only replace a dedicated directory containing the standard Whoosh files.
+	snapshot = []
+	has_toc = False
+	for path in sorted(folder.iterdir()):
+		is_toc = re.fullmatch(r'_MAIN_[0-9]+\.toc', path.name)
+		is_segment = re.fullmatch(r'MAIN_[a-zA-Z0-9]+\.seg', path.name)
+		if (path.is_symlink() or not path.is_file() or
+				not (is_toc or is_segment or path.name == 'MAIN_WRITELOCK')):
+			raise ValueError(f'Unexpected file in index directory: {path}')
+		has_toc = has_toc or bool(is_toc)
+		info = path.stat()
+		snapshot.append((path.name, info.st_ino, info.st_size, info.st_mtime_ns))
+	if snapshot and not has_toc:
+		raise ValueError(f'Not a search index: {folder}')
+	return snapshot
+
 def search_make_index(docs_folder, index_folder, rebuild=False):
-	'''
-	Create a semantic search index for a [docs_folder] which contains .txt files storing the index in [index_folder].
-	Returns a question answering object used by the search function.
-	'''
-	if rebuild:
-		shutil.rmtree(index_folder, ignore_errors=True)
-	text.SimpleQA.initialize_index(index_folder)
-	docs = []
-	fnames = [x for x in os.listdir(docs_folder) if x.endswith('.txt')]
-	for fn in fnames:
-		raw_text = open(docs_folder + fn).read()
-		encd = str(raw_text).encode('ascii', 'ignore')
-		docs.append(str(encd))
-	# indexing from folder had encoding problems, couldn't find working recode syntax 
-	# !apt install recode
-	# !recode UTF8..ISO-8859-15 ./en_docs/*.txt
-	# text.SimpleQA.index_from_folder(
-	#     './en_docs',
-	#     index_folder,
-	#     use_text_extraction=False, #MIGHT TAKE FOREVER IF TRUE!?
-	#     multisegment=True,
-	#     procs=4, # speed up indexing with multiple cores
-	#     breakup_docs=True, # this slows indexing but speeds up answer retrieval
-	# )
-	text.SimpleQA.index_from_list(
-		docs,
-		index_folder,
-		commit_every=len(docs),
-		multisegment=True,
-		procs=4, # speed up indexing with multiple cores
-		breakup_docs=True # this slows indexing but speeds up answer retrieval
-	)
-	return text.SimpleQA(index_folder)
+	"""
+	Build a search index from UTF-8 text files, ordered by filename.
+	Rebuild only a dedicated index directory. Keep the old index until the
+	replacement has searchable passages and opens successfully.
+	"""
+	source = Path(docs_folder).resolve(strict=True)
+	target = Path(index_folder).absolute()
+	destination = target.resolve()
+	if destination == source or destination in source.parents:
+		raise ValueError('The index must not contain the source documents')
+	before = _index_snapshot(target, rebuild)
+	docs = [p.read_text(encoding='utf-8-sig') for p in sorted(source.iterdir())
+			if p.suffix.lower() == '.txt' and p.is_file()]
+	if not docs:
+		raise ValueError('No text documents to index')
+
+	target.parent.mkdir(parents=True, exist_ok=True)
+	work = Path(tempfile.mkdtemp(prefix='.eznlp-', dir=target.parent))
+	new, old = work / 'new', work / 'previous'
+	installed = complete = False
+	try:
+		ix = text.SimpleQA.initialize_index(str(new))
+		try:
+			text.SimpleQA.index_from_list(
+				docs, str(new), multisegment=True,
+				procs=1 if len(docs) <= 4 else 4, breakup_docs=True
+			)
+			if not ix.doc_count():
+				raise ValueError('No searchable passages in the input documents')
+		finally:
+			ix.close()
+
+		if _index_snapshot(target, rebuild) != before:
+			raise RuntimeError('The index changed during the rebuild')
+		if before is not None:
+			target.rename(old)
+		new.rename(target)
+		installed = True
+		qa = text.SimpleQA(str(target))
+		complete = True
+		return qa
+	except BaseException:
+		if installed:
+			target.rename(new)
+		if old.exists():
+			old.rename(target)
+		raise
+	finally:
+		# A failed rollback must never delete the only remaining original.
+		if complete or not old.exists():
+			shutil.rmtree(work)
 
 def search(qae, query, show_html=False):
 	'''
