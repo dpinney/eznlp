@@ -34,5 +34,27 @@ jobs:
           python -m pip check
       - name: Test the installed package
         run: |
-          # Start TensorFlow in a fresh worker process.
-          python -I -c 'import multiprocessing as mp; mp.set_start_method("spawn"); import eznlp; eznlp._run_all_tests()'
+          # Exercise the installed wheel against the versioned sample. The
+          # former Google Drive archive used by _get_sample_data returns 404.
+          python -I -c '
+          import multiprocessing as mp
+          from http.server import HTTPServer, SimpleHTTPRequestHandler
+          from pathlib import Path
+          from threading import Thread
+
+          mp.set_start_method("spawn")
+          import eznlp
+
+          sample = Path("demo_doc_pge.txt")
+          expected = sample.read_text(encoding="utf-8")
+          assert expected.strip()
+          assert eznlp.get_text(str(sample)).strip() == expected.strip()
+          with HTTPServer(("127.0.0.1", 0), SimpleHTTPRequestHandler) as server:
+              Thread(target=server.handle_request, daemon=True).start()
+              url = f"http://127.0.0.1:{server.server_port}/{sample.name}"
+              assert eznlp.get_text(url, is_url=True) == expected
+
+          entities = eznlp.named_entities(expected)
+          assert entities and all(len(pair) == 2 for pair in entities)
+          print(f"Read {len(expected)} characters and identified {len(entities)} entities")
+          '
