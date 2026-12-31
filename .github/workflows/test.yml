@@ -7,11 +7,32 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # ktrain’s bundled recognizer uses the Keras 2 API.
+      TF_USE_LEGACY_KERAS: "1"
+      TF_NUM_INTRAOP_THREADS: "2"
+      TF_NUM_INTEROP_THREADS: "1"
     steps:
-      - name: Install
-        run: pip install git+https://github.com/dpinney/eznlp
-      - name: Test
-        run: python -c 'import eznlp; eznlp._run_all_tests()'
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Check text, index recovery and worker behavior
+        run: python -m unittest discover -s tests -v
+      - name: Install the checkout with CPU PyTorch and ktrain-compatible Keras
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install . 'numpy<2' 'tensorflow~=2.18.0' 'tf-keras~=2.18.0' 'transformers<5' 'setuptools<81'
+          python -m pip check
+      - name: Test the installed package
+        run: |
+          # Start TensorFlow in a fresh worker process.
+          python -I -c 'import multiprocessing as mp; mp.set_start_method("spawn"); import eznlp; eznlp._run_all_tests()'
