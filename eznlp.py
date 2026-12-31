@@ -2,28 +2,31 @@
 
 from ktrain import text
 import os
-import urllib
+import re
+import urllib.request
 import shutil
+import tempfile
+from pathlib import Path
 import textract
-from multiprocessing import Process, Queue
+from concurrent.futures import ProcessPoolExecutor
 import requests
 from urllib.parse import quote_plus
 
 def get_text(target, is_url=False):
-	'''
-	Get text from the [target] file or url regardless of format.
-	User [is_url] flag to indicate the [target] is a url.
-	Supports everthing textract does: https://textract.readthedocs.io/en/stable/
-	'''
-	if not is_url:
-		text = textract.process(target)
-		#TODO: Additional PDF options:
-		#text2 = textract.process(ermco_doc).decode(sys.stdout.encoding)
-		#text3 = textract.process(ermco_doc, method='pdfminer').decode(sys.stdout.encoding)
+	"""
+	Return Unicode text from a local file supported by textract or a text URL.
+	Use the response charset for URLs and default to UTF-8 for unlabelled data.
+	"""
+	if is_url:
+		with urllib.request.urlopen(target, timeout=30) as response:
+			data = response.read()
+			encoding = response.headers.get_content_charset()
 	else:
-		response = urllib.request.urlopen(target)
-		text = response.read()
-	return str(text)
+		data = textract.process(target)
+		encoding = None
+	if encoding in (None, 'utf-8', 'utf8'):
+		encoding = 'utf-8-sig'
+	return data if isinstance(data, str) else data.decode(encoding)
 
 def summarize(string):
 	'''
@@ -59,40 +62,83 @@ def subjects(string, string_list):
 	)
 	return res
 
+def _index_snapshot(folder, rebuild):
+	"""Reject unrelated destinations and notice changes during a rebuild."""
+	if folder.is_symlink():
+		raise ValueError('The index directory cannot be a symbolic link')
+	if not folder.exists():
+		return None
+	if not rebuild or not folder.is_dir():
+		raise ValueError(f'Index path already exists: {folder}')
+
+	# Only replace a dedicated directory containing the standard Whoosh files.
+	snapshot = []
+	has_toc = False
+	for path in sorted(folder.iterdir()):
+		is_toc = re.fullmatch(r'_MAIN_[0-9]+\.toc', path.name)
+		is_segment = re.fullmatch(r'MAIN_[a-zA-Z0-9]+\.seg', path.name)
+		if (path.is_symlink() or not path.is_file() or
+				not (is_toc or is_segment or path.name == 'MAIN_WRITELOCK')):
+			raise ValueError(f'Unexpected file in index directory: {path}')
+		has_toc = has_toc or bool(is_toc)
+		info = path.stat()
+		snapshot.append((path.name, info.st_ino, info.st_size, info.st_mtime_ns))
+	if snapshot and not has_toc:
+		raise ValueError(f'Not a search index: {folder}')
+	return snapshot
+
 def search_make_index(docs_folder, index_folder, rebuild=False):
-	'''
-	Create a semantic search index for a [docs_folder] which contains .txt files storing the index in [index_folder].
-	Returns a question answering object used by the search function.
-	'''
-	if rebuild:
-		shutil.rmtree(index_folder, ignore_errors=True)
-	text.SimpleQA.initialize_index(index_folder)
-	docs = []
-	fnames = [x for x in os.listdir(docs_folder) if x.endswith('.txt')]
-	for fn in fnames:
-		raw_text = open(docs_folder + fn).read()
-		encd = str(raw_text).encode('ascii', 'ignore')
-		docs.append(str(encd))
-	# indexing from folder had encoding problems, couldn't find working recode syntax 
-	# !apt install recode
-	# !recode UTF8..ISO-8859-15 ./en_docs/*.txt
-	# text.SimpleQA.index_from_folder(
-	#     './en_docs',
-	#     index_folder,
-	#     use_text_extraction=False, #MIGHT TAKE FOREVER IF TRUE!?
-	#     multisegment=True,
-	#     procs=4, # speed up indexing with multiple cores
-	#     breakup_docs=True, # this slows indexing but speeds up answer retrieval
-	# )
-	text.SimpleQA.index_from_list(
-		docs,
-		index_folder,
-		commit_every=len(docs),
-		multisegment=True,
-		procs=4, # speed up indexing with multiple cores
-		breakup_docs=True # this slows indexing but speeds up answer retrieval
-	)
-	return text.SimpleQA(index_folder)
+	"""
+	Build a search index from UTF-8 text files, ordered by filename.
+	Rebuild only a dedicated index directory. Keep the old index until the
+	replacement has searchable passages and opens successfully.
+	"""
+	source = Path(docs_folder).resolve(strict=True)
+	target = Path(index_folder).absolute()
+	destination = target.resolve()
+	if destination == source or destination in source.parents:
+		raise ValueError('The index must not contain the source documents')
+	before = _index_snapshot(target, rebuild)
+	docs = [p.read_text(encoding='utf-8-sig') for p in sorted(source.iterdir())
+			if p.suffix.lower() == '.txt' and p.is_file()]
+	if not docs:
+		raise ValueError('No text documents to index')
+
+	target.parent.mkdir(parents=True, exist_ok=True)
+	work = Path(tempfile.mkdtemp(prefix='.eznlp-', dir=target.parent))
+	new, old = work / 'new', work / 'previous'
+	installed = complete = False
+	try:
+		ix = text.SimpleQA.initialize_index(str(new))
+		try:
+			text.SimpleQA.index_from_list(
+				docs, str(new), multisegment=True,
+				procs=1 if len(docs) <= 4 else 4, breakup_docs=True
+			)
+			if not ix.doc_count():
+				raise ValueError('No searchable passages in the input documents')
+		finally:
+			ix.close()
+
+		if _index_snapshot(target, rebuild) != before:
+			raise RuntimeError('The index changed during the rebuild')
+		if before is not None:
+			target.rename(old)
+		new.rename(target)
+		installed = True
+		qa = text.SimpleQA(str(target))
+		complete = True
+		return qa
+	except BaseException:
+		if installed:
+			target.rename(new)
+		if old.exists():
+			old.rename(target)
+		raise
+	finally:
+		# A failed rollback must never delete the only remaining original.
+		if complete or not old.exists():
+			shutil.rmtree(work)
 
 def search(qae, query, show_html=False):
 	'''
@@ -104,20 +150,17 @@ def search(qae, query, show_html=False):
 		qae.display_answers(answers)
 	return answers
 
+def _predict_entities(doc):
+	# Keep the model's TensorFlow mode change out of the caller.
+	os.environ['DISABLE_V2_BEHAVIOR'] = '1'
+	ner = text.shallownlp.NER()
+	return set(ner.predict(doc, merge_tokens=True))
+
 def named_entities(doc):
-	''' 
-	Identify all named entities (persons, places, organizations) in the [doc].
-	'''
-	queue = Queue()
-	def inner_func(doc2):
-		os.environ['DISABLE_V2_BEHAVIOR'] = '1'
-		ner = text.shallownlp.NER()
-		outs = ner.predict(doc2, merge_tokens=True)
-		queue.put(set(outs))
-	p = Process(target=inner_func, args=(doc,))
-	p.start()
-	p.join()
-	return queue.get()
+	"""Return unique (name, type) pairs. Propagate prediction errors to the caller."""
+	# Drain large results and forward worker exceptions before joining the process.
+	with ProcessPoolExecutor(max_workers=1) as pool:
+		return pool.submit(_predict_entities, doc).result()
 
 def _google_answer():
 	'''
