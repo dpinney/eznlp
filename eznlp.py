@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from pathlib import Path
 import textract
-from multiprocessing import Process, Queue
+from concurrent.futures import ProcessPoolExecutor
 import requests
 from urllib.parse import quote_plus
 
@@ -150,20 +150,17 @@ def search(qae, query, show_html=False):
 		qae.display_answers(answers)
 	return answers
 
+def _predict_entities(doc):
+	# Keep the model's TensorFlow mode change out of the caller.
+	os.environ['DISABLE_V2_BEHAVIOR'] = '1'
+	ner = text.shallownlp.NER()
+	return set(ner.predict(doc, merge_tokens=True))
+
 def named_entities(doc):
-	''' 
-	Identify all named entities (persons, places, organizations) in the [doc].
-	'''
-	queue = Queue()
-	def inner_func(doc2):
-		os.environ['DISABLE_V2_BEHAVIOR'] = '1'
-		ner = text.shallownlp.NER()
-		outs = ner.predict(doc2, merge_tokens=True)
-		queue.put(set(outs))
-	p = Process(target=inner_func, args=(doc,))
-	p.start()
-	p.join()
-	return queue.get()
+	"""Return unique (name, type) pairs. Propagate prediction errors to the caller."""
+	# Drain large results and forward worker exceptions before joining the process.
+	with ProcessPoolExecutor(max_workers=1) as pool:
+		return pool.submit(_predict_entities, doc).result()
 
 def _google_answer():
 	'''

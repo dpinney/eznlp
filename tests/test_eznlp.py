@@ -3,6 +3,7 @@ from email.message import Message
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import subprocess
 import sys
 import unittest
 from unittest.mock import Mock, patch
@@ -162,3 +163,12 @@ class IndexTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             eznlp.search_make_index(self.docs, self.target, rebuild=True)
         self.assertEqual(notes.read_text(), 'chapter 1')
+
+
+class EntityTests(unittest.TestCase):
+    def test_spawned_worker_returns_large_results_and_exceptions(self):
+        script = Path(__file__).with_name('_entity_worker.py')
+        for case in ['large', 'error']:
+            with self.subTest(case=case):
+                subprocess.run([sys.executable, '-I', '-B', str(script), case],
+                               check=True, timeout=30)
