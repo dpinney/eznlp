@@ -2,7 +2,7 @@
 
 from ktrain import text
 import os
-import urllib
+import urllib.request
 import shutil
 import textract
 from multiprocessing import Process, Queue
@@ -10,20 +10,20 @@ import requests
 from urllib.parse import quote_plus
 
 def get_text(target, is_url=False):
-	'''
-	Get text from the [target] file or url regardless of format.
-	User [is_url] flag to indicate the [target] is a url.
-	Supports everthing textract does: https://textract.readthedocs.io/en/stable/
-	'''
-	if not is_url:
-		text = textract.process(target)
-		#TODO: Additional PDF options:
-		#text2 = textract.process(ermco_doc).decode(sys.stdout.encoding)
-		#text3 = textract.process(ermco_doc, method='pdfminer').decode(sys.stdout.encoding)
+	"""
+	Return Unicode text from a local file supported by textract or a text URL.
+	Use the response charset for URLs and default to UTF-8 for unlabelled data.
+	"""
+	if is_url:
+		with urllib.request.urlopen(target, timeout=30) as response:
+			data = response.read()
+			encoding = response.headers.get_content_charset()
 	else:
-		response = urllib.request.urlopen(target)
-		text = response.read()
-	return str(text)
+		data = textract.process(target)
+		encoding = None
+	if encoding in (None, 'utf-8', 'utf8'):
+		encoding = 'utf-8-sig'
+	return data if isinstance(data, str) else data.decode(encoding)
 
 def summarize(string):
 	'''
